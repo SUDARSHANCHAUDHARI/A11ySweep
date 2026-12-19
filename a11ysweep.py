@@ -389,7 +389,8 @@ class WebOnlyRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not re.match(r'^https?://', newurl, re.I):
             fp.close()
-            raise urllib.error.HTTPError(req.full_url, code, 'redirect to a non-web address is not followed', headers, None)
+            # URLError, not HTTPError: an HTTPError built without a response crashes on close() in Python 3.8
+            raise urllib.error.URLError('redirect to a non-web address is not followed')
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
