@@ -5,9 +5,12 @@ Standard library only. Prints a report grouped by severity with the WCAG referen
 finding, or JSON with --json. Exits 1 when errors are found, 2 when the input cannot be read.
 """
 import argparse
+import http.client
 import json
+import os
 import re
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -16,6 +19,9 @@ from html.parser import HTMLParser
 
 VERSION = '1.0.0'
 MAX_BYTES = 5_000_000
+MAX_DEPTH = 200
+FETCH_SECONDS = 30
+HTML_TYPES = ('text/html', 'application/xhtml+xml')
 SEVERITY_ORDER = {'error': 0, 'warning': 1}
 
 # rule id -> (severity, WCAG reference, short description)
@@ -99,7 +105,8 @@ class TreeBuilder(HTMLParser):
         top = self.stack[-1]
         node = Node(tag, {k.lower(): (v or '') for k, v in attrs}, top, self.getpos()[0])
         top.content.append(node)
-        if tag not in VOID:
+        # Past MAX_DEPTH the element is kept but not opened, so a hostile page cannot overflow the recursion limit.
+        if tag not in VOID and len(self.stack) < MAX_DEPTH:
             self.stack.append(node)
 
     def handle_endtag(self, tag):
@@ -376,18 +383,53 @@ def accessible_name_without_content(node, by_id):
 
 
 # ---------- input and output ----------
+class WebOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow redirects to http and https only (urllib would also follow ftp)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not re.match(r'^https?://', newurl, re.I):
+            fp.close()
+            raise urllib.error.HTTPError(req.full_url, code, 'redirect to a non-web address is not followed', headers, None)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def read_limited(resp, source):
+    """Read up to MAX_BYTES + 1 bytes, giving up after FETCH_SECONDS in total (a slow drip must not hang the audit)."""
+    deadline = time.monotonic() + FETCH_SECONDS
+    chunks, size = [], 0
+    while size <= MAX_BYTES:
+        chunk = resp.read1(min(65536, MAX_BYTES + 1 - size))  # read1 returns what has arrived instead of waiting for a full block
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+        if time.monotonic() > deadline:
+            raise OSError(f'took longer than {FETCH_SECONDS} s')
+    return b''.join(chunks)
+
+
 def load_source(source):
     """Returns (html, label). Raises OSError or ValueError with a plain message."""
     if source == '-':
         return sys.stdin.read(), 'stdin'
     if re.match(r'^https?://', source, re.I):
         req = urllib.request.Request(source, headers={'User-Agent': f'A11ySweep/{VERSION}'})
+        opener = urllib.request.build_opener(WebOnlyRedirects)
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read(MAX_BYTES + 1)
+            with opener.open(req, timeout=15) as resp:
+                ctype = resp.headers.get_content_type() if resp.headers.get('Content-Type') else ''
+                if ctype and ctype not in HTML_TYPES:
+                    raise ValueError(f'{source} is not HTML (content type {ctype})')
                 charset = resp.headers.get_content_charset() or 'utf-8'
-        except (urllib.error.URLError, TimeoutError) as err:
-            raise OSError(f'cannot fetch {source}: {getattr(err, "reason", err)}')
+                raw = read_limited(resp, source)
+                expected = resp.headers.get('Content-Length', '')
+        except (OSError, http.client.HTTPException) as err:
+            if isinstance(err, urllib.error.HTTPError):
+                err.close()  # release the response held by the error
+            reason = ' '.join(str(getattr(err, 'reason', None) or err).split())  # one line, whatever urllib says
+            raise OSError(f'cannot fetch {source}: {reason}')
+        if expected.isdigit() and len(raw) < int(expected) and len(raw) <= MAX_BYTES:
+            raise OSError(f'cannot fetch {source}: the connection closed after {len(raw)} of {expected} bytes')
         if len(raw) > MAX_BYTES:
             raise ValueError(f'{source} is larger than {MAX_BYTES // 1_000_000} MB')
         try:
@@ -400,6 +442,8 @@ def load_source(source):
         raw = fh.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError(f'{source} is larger than {MAX_BYTES // 1_000_000} MB')
+    if b'\x00' in raw[:1024]:
+        raise ValueError(f'{source} looks like a binary file, not HTML')
     return raw.decode('utf-8', errors='replace'), source
 
 
@@ -464,13 +508,26 @@ def main(argv=None):
 
     issues = Audit(html).run()
     if args.json:
-        print(json.dumps({'source': label, 'summary': summarize(issues), 'issues': [asdict(i) for i in issues]}, indent=2))
+        out = json.dumps({'source': label, 'summary': summarize(issues), 'issues': [asdict(i) for i in issues]}, indent=2)
     else:
-        print(render_text(label, issues))
+        out = render_text(label, issues)
+    try:
+        sys.stdout.write(out + '\n')
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader (head, less) went away. Stop quietly and keep Python from complaining at exit.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
     s = summarize(issues)
     failing = s['errors'] + (s['warnings'] if args.fail_on == 'warning' else 0)
     return 1 if failing else 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print('a11ysweep: interrupted', file=sys.stderr)
+        sys.exit(130)

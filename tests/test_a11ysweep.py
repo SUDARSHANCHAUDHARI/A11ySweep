@@ -6,7 +6,9 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -282,6 +284,119 @@ class UrlInput(unittest.TestCase):
         code, _, err = run_cli(['http://127.0.0.1:9/'])
         self.assertEqual(code, 2)
         self.assertIn('cannot fetch', err)
+
+
+class OddHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def do_GET(self):
+        path = self.path
+        if path == '/pdf':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/pdf')
+            self.send_header('Content-Length', '4')
+            self.end_headers()
+            self.wfile.write(b'%PDF')
+        elif path == '/ftp':
+            self.send_response(302)
+            self.send_header('Location', 'ftp://127.0.0.1:1/x')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif path == '/short':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Length', '5000')
+            self.end_headers()
+            self.wfile.write(b'<html>')
+            self.wfile.flush()
+            self.close_connection = True
+        elif path == '/drip':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.end_headers()
+            try:
+                for _ in range(60):
+                    self.wfile.write(b'<p>x</p>')
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                pass
+            self.close_connection = True
+
+    def log_message(self, *args):
+        pass
+
+
+class UrlFailurePaths(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), OddHandler)
+        cls.server.daemon_threads = True
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f'http://127.0.0.1:{cls.server.server_port}'
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def fail(self, path):
+        code, out, err = run_cli([self.base + path])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, '')
+        self.assertEqual(err.count('\n'), 1)
+        return err
+
+    def test_non_html_content_type(self):
+        self.assertIn('not HTML (content type application/pdf)', self.fail('/pdf'))
+
+    def test_redirect_to_ftp_is_refused(self):
+        self.assertIn('non-web address', self.fail('/ftp'))
+
+    def test_truncated_body_is_an_error(self):
+        self.assertIn('connection closed after 6 of 5000 bytes', self.fail('/short'))
+
+    def test_slow_drip_hits_the_total_limit(self):
+        original = a.FETCH_SECONDS
+        a.FETCH_SECONDS = 0.5
+        try:
+            self.assertIn('took longer than', self.fail('/drip'))
+        finally:
+            a.FETCH_SECONDS = original
+
+    def test_invalid_url_is_a_clear_error(self):
+        code, _, err = run_cli(['http://exa mple.com/'])
+        self.assertEqual(code, 2)
+        self.assertIn('cannot fetch', err)
+
+
+class LocalInput(unittest.TestCase):
+    def test_binary_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'x.png')
+            with open(path, 'wb') as fh:
+                fh.write(b'\x89PNG\x00\x00\x00')
+            code, _, err = run_cli([path])
+        self.assertEqual(code, 2)
+        self.assertIn('binary', err)
+
+    def test_very_deep_nesting_does_not_overflow(self):
+        html = '<html lang="en"><head><title>T</title></head><body>' + '<div>' * 50000 + 'x</body></html>'
+        self.assertEqual(a.Audit(html).run(), [])
+
+    def test_broken_pipe_is_quiet(self):
+        class Closed(io.StringIO):
+            def write(self, s):
+                raise BrokenPipeError()
+
+        real = sys.stdout
+        sys.stdout = Closed()
+        try:
+            with mock.patch('os.dup2'):
+                code = a.main([os.path.join(SAMPLES, 'clean.html')])
+        finally:
+            sys.stdout = real
+        self.assertEqual(code, 0)
 
 
 if __name__ == '__main__':
