@@ -51,6 +51,9 @@ python3 -m unittest discover -s tests
 
 - Contrast is checked only for inline `style` attributes with hex, `rgb()` or basic named colours. Colours from stylesheets or `var()` are skipped.
 - The page is not rendered, so scripts, CSS and ARIA roles added at run time are not seen.
+- A URL must answer with `text/html` or `application/xhtml+xml` (or no content type). Anything else, such as a PDF, an image or JSON, is refused with exit code 2. A local file with NUL bytes is refused too.
+- A fetch stops after 15 s without data, or 30 s in total. Pages over 5 MB, responses that end before `Content-Length`, and redirects to anything but http or https are errors.
+- Elements nested deeper than 200 levels are checked but not opened as parents, so a hostile page cannot overflow the parser.
 - Duplicate `id` maps to WCAG 4.1.1, which WCAG 2.2 marked obsolete. It is still worth fixing because it breaks label and ARIA links.
 
 ## Requirements
