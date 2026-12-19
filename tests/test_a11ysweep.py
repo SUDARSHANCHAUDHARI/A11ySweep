@@ -221,6 +221,20 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('a11ysweep:', err)
 
+    def test_escapes_in_error_messages_are_neutralised(self):
+        def boom(source):
+            raise OSError(f'cannot fetch {source}: \x1b[31mreason\x07')
+        original = a.load_source
+        a.load_source = boom
+        try:
+            code, _, err = run_cli(['http://example.invalid/\x1b[31m'])
+        finally:
+            a.load_source = original
+        self.assertEqual(code, 2)
+        self.assertNotIn('\x1b', err)
+        self.assertNotIn('\x07', err)
+        self.assertIn('?[31mreason?', err)
+
     def test_unsupported_scheme_exits_2(self):
         code, _, err = run_cli(['ftp://example.com/x.html'])
         self.assertEqual(code, 2)
