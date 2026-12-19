@@ -459,7 +459,7 @@ def main(argv=None):
     try:
         html, label = load_source(args.source)
     except (OSError, ValueError) as err:
-        print(f'a11ysweep: {err}', file=sys.stderr)
+        print(f'a11ysweep: {clean(str(err))}', file=sys.stderr)
         return 2
 
     issues = Audit(html).run()
